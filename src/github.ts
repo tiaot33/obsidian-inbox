@@ -3,9 +3,35 @@ import { AppError } from "./errors.js";
 const FLEETING_PATH_RE = /^01-每日\/zk\/\d{4}-\d{2}-\d{2} \d{4}(?:-\d+)?\.md$/;
 const DAILY_PATH_RE = /^01-每日\/\d{4}\/\d{2}\/\d{4}-\d{2}-\d{2}\.md$/;
 const CLIPPING_PATH_RE = /^Clippings\/\d{4}-\d{2}-\d{2}\/[^/\\]+\.md$/;
+const DEDUP_READ_PATH_RE = /^(?:Clippings|00-临时)\/(?:[^/\\]+\/)*[^/\\]+\.md$/;
 const ALLOWED_DIR_PATH_RE =
   /^(?:01-每日\/zk|01-每日(?:\/\d{4}(?:\/\d{2})?)?|Clippings(?:\/\d{4}-\d{2}-\d{2})?)$/;
 const DEFAULT_GITHUB_TIMEOUT_MS = 15_000;
+const MAX_CODE_SEARCH_QUERY_LEN = 256;
+
+export const DEDUP_SEARCH_SCOPES = ["Clippings", "00-临时"] as const;
+export type DedupSearchScope = (typeof DEDUP_SEARCH_SCOPES)[number];
+
+export function assertAllowedDedupReadPath(filePath: string): void {
+  if (
+    !filePath ||
+    filePath.startsWith("/") ||
+    filePath.includes("..") ||
+    filePath.includes("\\") ||
+    /[\x00-\x1f\x7f]/.test(filePath)
+  ) {
+    throw new AppError(400, "INVALID_PATH", `Disallowed dedup path: ${filePath}`);
+  }
+
+  if (!DEDUP_READ_PATH_RE.test(filePath)) {
+    throw new AppError(403, "PATH_NOT_ALLOWED", `Path outside allowed dedup directories: ${filePath}`);
+  }
+
+  const segments = filePath.split("/");
+  if (segments.some((seg) => !seg || seg.startsWith("."))) {
+    throw new AppError(400, "INVALID_PATH", `Hidden path segment not allowed: ${filePath}`);
+  }
+}
 
 export function assertAllowedVaultDirPath(dirPath: string): void {
   if (
@@ -75,8 +101,15 @@ export interface WriteResult {
   htmlUrl?: string;
 }
 
+export interface VaultSearchHit {
+  path: string;
+  htmlUrl?: string;
+}
+
 export interface VaultStore {
   getFile(filePath: string): Promise<VaultFile | null>;
+  getDedupFile(filePath: string): Promise<VaultFile | null>;
+  searchDedupFiles(terms: string[], scope: DedupSearchScope): Promise<VaultSearchHit[]>;
   listDir(dirPath: string): Promise<VaultDirEntry[]>;
   createFile(filePath: string, content: string, message: string): Promise<WriteResult>;
   updateFile(filePath: string, content: string, sha: string, message: string): Promise<WriteResult>;
@@ -111,6 +144,18 @@ export function withNumericSuffix(filePath: string, attempt: number): string {
 function isFileAlreadyExists422(detail: string): boolean {
   const unescaped = detail.replace(/\\"/g, '"');
   return /"?sha"?\s+wasn't\s+supplied/i.test(unescaped);
+}
+
+function truncateCodeSearchTerm(raw: string, maxLen: number): string {
+  const cleaned = raw.replace(/["\x00-\x1f\x7f]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned || maxLen <= 0) return "";
+  if (cleaned.length <= maxLen) return cleaned;
+  let out = "";
+  for (const ch of cleaned) {
+    if (out.length + ch.length > maxLen) break;
+    out += ch;
+  }
+  return out.trim();
 }
 
 export class GitHubVaultStore implements VaultStore {
@@ -165,6 +210,84 @@ export class GitHubVaultStore implements VaultStore {
 
   async getFile(filePath: string): Promise<VaultFile | null> {
     assertAllowedVaultPath(filePath);
+    return this.readFileByPath(filePath);
+  }
+
+  async getDedupFile(filePath: string): Promise<VaultFile | null> {
+    assertAllowedDedupReadPath(filePath);
+    return this.readFileByPath(filePath);
+  }
+
+  async searchDedupFiles(terms: string[], scope: DedupSearchScope): Promise<VaultSearchHit[]> {
+    if (!DEDUP_SEARCH_SCOPES.includes(scope)) {
+      throw new AppError(403, "PATH_NOT_ALLOWED", `Disallowed dedup search scope: ${String(scope)}`);
+    }
+
+    const qualifiers = `repo:${this.owner}/${this.repo} path:${scope}`;
+    const maxTermsBudget = MAX_CODE_SEARCH_QUERY_LEN - qualifiers.length - 1; // space before qualifiers
+    const quotedTerms: string[] = [];
+    let usedLen = 0;
+
+    for (const rawTerm of terms) {
+      const remaining = maxTermsBudget - usedLen - (quotedTerms.length > 0 ? 1 : 0) - 2; // space + quotes
+      if (remaining <= 0) break;
+      const clean = truncateCodeSearchTerm(rawTerm, remaining);
+      if (!clean) continue;
+      if (quotedTerms.length > 0 && clean.length < rawTerm.trim().length) {
+        // Skip secondary query-param terms that cannot fit intact
+        continue;
+      }
+      quotedTerms.push(`"${clean}"`);
+      usedLen += (quotedTerms.length > 1 ? 1 : 0) + clean.length + 2;
+    }
+
+    if (quotedTerms.length === 0) {
+      return [];
+    }
+
+    const params = new URLSearchParams({
+      q: `${quotedTerms.join(" ")} ${qualifiers}`,
+      per_page: "10",
+    });
+    const url = `${this.apiBaseUrl}/search/code?${params.toString()}`;
+    const res = await this.request(
+      url,
+      {
+        method: "GET",
+        headers: this.headers(),
+      },
+      "GITHUB_READ_ERROR",
+    );
+
+    if (!res.ok) {
+      const detail = await safeReadText(res);
+      console.error(`[obsidian-inbox] GitHub code search failed (${res.status}) for scope ${scope}:`, detail);
+      throw new AppError(502, "GITHUB_READ_ERROR", `GitHub code search failed with HTTP ${res.status}`);
+    }
+
+    const data = (await res.json()) as {
+      items?: Array<{ path?: unknown; html_url?: unknown }>;
+    };
+    const prefix = `${scope}/`;
+    const hits: VaultSearchHit[] = [];
+
+    for (const item of data.items ?? []) {
+      if (typeof item.path !== "string" || !item.path.startsWith(prefix)) continue;
+      try {
+        assertAllowedDedupReadPath(item.path);
+      } catch {
+        continue;
+      }
+      hits.push({
+        path: item.path,
+        htmlUrl: typeof item.html_url === "string" ? item.html_url : undefined,
+      });
+    }
+
+    return hits;
+  }
+
+  private async readFileByPath(filePath: string): Promise<VaultFile | null> {
     const url = `${this.contentsUrl(filePath)}?ref=${encodeURIComponent(this.branch)}`;
     const res = await this.request(
       url,

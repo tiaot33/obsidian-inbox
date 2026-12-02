@@ -10,7 +10,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **1. 闪念** | `POST /api/fleeting`<br>`add_fleeting` | `01-每日/zk/YYYY-MM-DD HHmm.md` | 只新建 | 同分钟重名自动补 `-2`..`-20` | `inbox(fleeting): <title>` |
 | **2. 每日记录** | `POST /api/daily`<br>`append_daily` | `01-每日/YYYY/MM/YYYY-MM-DD.md` | 不存在则新建；<br>已存在则追加 | `sha` 乐观锁，遇 `409`/`422` 自动重读合并（最多 3 次） | 新建：`inbox(daily): create YYYY-MM-DD`<br>追加：`inbox(daily): append YYYY-MM-DD` |
-| **3. 网页剪藏** | `POST /api/clipping`<br>`add_clipping` | `Clippings/YYYY-MM-DD/<清洗后标题>.md` | 只新建（支持直传 `markdown` 或服务端抓取） | 同日同 URL 自动幂等返回已有路径；同日不同 URL 重名补 `-2`..`-20` | `inbox(clipping): <title>` |
+| **3. 网页剪藏** | `POST /api/clipping`<br>`add_clipping` | `Clippings/YYYY-MM-DD/<清洗后标题>.md` | 只新建（支持直传 `markdown` 或服务端抓取） | 写入前在 `Clippings/` 与 `00-临时/` 跨天 URL 幂等判重（并保留同日碰撞兜底）；不同 URL 重名补 `-2`..`-20` | `inbox(clipping): <title>` |
 
 ---
 
@@ -264,9 +264,9 @@ modified_at: 2026-11-29T21:15
   4. 按 Unicode 码点最多保留前 **100** 个字符（不截断半个 Emoji）；
   5. 若命中 Windows 保留名（`CON`、`PRN`、`AUX`、`NUL`、`COM1`–`COM9`、`LPT1`–`LPT9`，忽略大小写），自动加前缀 `_`（如 `_NUL.md`）；
   6. 若清洗后为空字符串，回退为 `clipping-HHmm.md`（如 `clipping-1830.md`）。
-- **同日同 URL 幂等判重与重名防覆盖**：
-  - 若同名文件已存在，服务端会用 `yaml` 解析已有文件的 `url:` 字段：若归一化后的 URL 相同，直接幂等返回已有文件路径（`action: "existing"`），不产生重复副本；
-  - 只有不同 URL 的两篇文章恰好同名时，才自动追加 `-2`..`-20`（如 `Go Escape Analysis Deep Dive-2.md`）。
+- **跨天与同日 URL 幂等判重及重名防覆盖**：
+  - 写入前会先通过 GitHub Code Search 在 `Clippings/` 与 `00-临时/` 检索候选 Markdown，并用 `yaml` 解析候选文件的 Frontmatter `url`（或 `source`）字段做归一化比对；命中则直接幂等返回已有文件路径（`action: "existing"`，HTTP `200`），不新建副本；
+  - 若搜索未命中但当天同名文件已存在，仍会触发同日碰撞二次核验：归一化 URL 相同则返回 `action: "existing"`，只有不同 URL 恰好同名时才自动追加 `-2`..`-20`（如 `Go Escape Analysis Deep Dive-2.md`）。
 
 ### Frontmatter 字段（按实际输出顺序）
 

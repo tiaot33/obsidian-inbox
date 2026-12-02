@@ -1,5 +1,6 @@
 import { z } from "zod";
 import {
+  buildDedupSearchTerms,
   clipUrl,
   normalizeHttpUrl,
   normalizeUrlForDedup,
@@ -16,7 +17,13 @@ import {
   getDailyNotePath,
   parseNoteFrontmatter,
 } from "./formatter.js";
-import { withNumericSuffix, type VaultStore } from "./github.js";
+import {
+  DEDUP_SEARCH_SCOPES,
+  withNumericSuffix,
+  type VaultFile,
+  type VaultSearchHit,
+  type VaultStore,
+} from "./github.js";
 
 const tagArraySchema = z.array(z.string().trim().min(1).max(60)).max(20).optional();
 
@@ -154,6 +161,18 @@ function estimateWordCount(markdown: string): number {
   return cjk + nonCjkWords;
 }
 
+function stripFrontmatter(markdown: string): string {
+  const normalized = markdown.replace(/\r\n|[\r\n\u2028\u2029]/g, "\n");
+  return normalized.replace(/^---\n(?:[\s\S]*?\n)?---(?:\n|$)/, "").trim();
+}
+
+function extractFrontmatterUrl(fm: Record<string, unknown> | null): string {
+  if (!fm) return "";
+  if (typeof fm.url === "string" && fm.url.trim()) return fm.url.trim();
+  if (typeof fm.source === "string" && fm.source.trim()) return fm.source.trim();
+  return "";
+}
+
 export class InboxService {
   private readonly store: VaultStore;
   readonly timeZone: string;
@@ -285,6 +304,18 @@ export class InboxService {
     const input = parseOrThrow(clippingInputSchema, rawInput);
     const normalizedInputUrl = normalizeHttpUrl(input.url);
 
+    const existingBeforeFetch = await this.findExistingClippingByUrl(normalizedInputUrl);
+    if (existingBeforeFetch) {
+      return {
+        action: "existing",
+        path: existingBeforeFetch.path,
+        title: existingBeforeFetch.title,
+        url: normalizedInputUrl,
+        wordCount: existingBeforeFetch.wordCount,
+        htmlUrl: existingBeforeFetch.htmlUrl,
+      };
+    }
+
     let finalUrl: string;
     let title: string;
     let author: string | string[] | undefined;
@@ -305,6 +336,19 @@ export class InboxService {
     } else {
       const article = await this.clipImpl(normalizedInputUrl, this.clipperOptions);
       finalUrl = stripTrackingParams(article.url);
+      if (normalizeUrlForDedup(finalUrl) !== normalizeUrlForDedup(normalizedInputUrl)) {
+        const existingAfterFetch = await this.findExistingClippingByUrl(finalUrl);
+        if (existingAfterFetch) {
+          return {
+            action: "existing",
+            path: existingAfterFetch.path,
+            title: existingAfterFetch.title,
+            url: finalUrl,
+            wordCount: existingAfterFetch.wordCount,
+            htmlUrl: existingAfterFetch.htmlUrl,
+          };
+        }
+      }
       title = input.title || article.title;
       author = input.author ?? article.author;
       published = input.published ?? article.published;
@@ -334,6 +378,58 @@ export class InboxService {
     });
   }
 
+  private async findExistingClippingByUrl(
+    url: string,
+  ): Promise<{ path: string; title: string; wordCount: number; htmlUrl?: string } | null> {
+    const targetDedupKey = normalizeUrlForDedup(url);
+    const searchTerms = buildDedupSearchTerms(url);
+    if (!targetDedupKey || searchTerms.length === 0) {
+      return null;
+    }
+
+    const seenPaths = new Set<string>();
+    for (const scope of DEDUP_SEARCH_SCOPES) {
+      let hits: VaultSearchHit[];
+      try {
+        hits = await this.store.searchDedupFiles(searchTerms, scope);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn(`[obsidian-inbox] Cross-day dedup search failed for scope "${scope}": ${msg}`);
+        continue;
+      }
+
+      for (const hit of hits) {
+        if (seenPaths.has(hit.path)) continue;
+        seenPaths.add(hit.path);
+
+        let existing: VaultFile | null;
+        try {
+          existing = await this.store.getDedupFile(hit.path);
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`[obsidian-inbox] Failed to verify dedup candidate ${hit.path}: ${msg}`);
+          continue;
+        }
+        if (!existing) continue;
+
+        const fm = parseNoteFrontmatter(existing.content);
+        const existingUrl = extractFrontmatterUrl(fm);
+        if (existingUrl && normalizeUrlForDedup(existingUrl) === targetDedupKey) {
+          const fallbackTitle = existing.path.slice(existing.path.lastIndexOf("/") + 1).replace(/\.md$/i, "");
+          const title = typeof fm?.title === "string" && fm.title.trim() ? fm.title.trim() : fallbackTitle;
+          return {
+            path: existing.path,
+            title,
+            wordCount: estimateWordCount(stripFrontmatter(existing.content)),
+            htmlUrl: existing.htmlUrl ?? hit.htmlUrl,
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
   private async saveClippingDeduplicated(params: {
     basePath: string;
     markdown: string;
@@ -341,7 +437,6 @@ export class InboxService {
     url: string;
     wordCount: number;
   }): Promise<ClippingResult> {
-    // ponytail: collision-triggered URL dedup avoids N+1 reads on the happy path; scan Clippings/YYYY-MM-DD only if cross-title same-day dupes become common
     const maxAttempts = 20;
     const targetDedupKey = normalizeUrlForDedup(params.url);
     const commitMessage = `inbox(clipping): ${params.title}`;
@@ -370,7 +465,7 @@ export class InboxService {
           const existing = await this.store.getFile(candidatePath);
           if (existing && targetDedupKey) {
             const fm = parseNoteFrontmatter(existing.content);
-            const existingUrl = typeof fm?.url === "string" ? fm.url : "";
+            const existingUrl = extractFrontmatterUrl(fm);
             if (existingUrl && normalizeUrlForDedup(existingUrl) === targetDedupKey) {
               return {
                 action: "existing",

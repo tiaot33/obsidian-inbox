@@ -4,9 +4,11 @@ import type { AddressInfo } from "node:net";
 import test from "node:test";
 import {
   assertPublicHttpUrl,
+  buildDedupSearchTerms,
   clipUrl,
   extractHttpUrl,
   isPrivateIp,
+  normalizeUrlForDedup,
   parseDefuddleMarkdown,
   stripTrackingParams,
 } from "../src/clipper.js";
@@ -21,6 +23,7 @@ test("assertAllowedVaultPath only permits the three inbox directories", () => {
 
   const disallowed = [
     "30-知识库/Go/逃逸分析.md",
+    "00-临时/草稿.md",
     "Templates/闪念模板.md",
     "_meta/工作流文件规划.md",
     "AGENTS.md",
@@ -60,6 +63,17 @@ test("extractHttpUrl, stripTrackingParams, and YAML parseDefuddleMarkdown handle
     stripTrackingParams("https://x.com/karpathy/status/12345?s=20&t=xyz&utm_medium=ios"),
     "https://x.com/karpathy/status/12345",
   );
+
+  // Dedup normalization sorts query params, strips tracking/hash/trailing slash
+  assert.equal(
+    normalizeUrlForDedup("https://example.com/post/?b=2&utm_source=x&a=1#sec"),
+    normalizeUrlForDedup("https://example.com/post?a=1&b=2"),
+  );
+  assert.deepEqual(
+    buildDedupSearchTerms("https://example.com/post/?b=2&utm_source=x&a=1#sec"),
+    ["example.com/post", "a=1", "b=2"],
+  );
+  assert.deepEqual(buildDedupSearchTerms("https://example.com/"), ["example.com"]);
 
   // Multiline block scalar, colons inside indented lines, and YAML list authors
   const multilineMd = [

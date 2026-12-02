@@ -171,12 +171,38 @@ export function normalizeUrlForDedup(rawUrl: string): string {
     const cleaned = stripTrackingParams(rawUrl.trim());
     const parsed = new URL(cleaned);
     parsed.hash = "";
+    parsed.searchParams.sort();
     if (parsed.pathname.length > 1) {
       parsed.pathname = parsed.pathname.replace(/\/+$/, "");
     }
     return parsed.toString();
   } catch {
     return "";
+  }
+}
+
+export function buildDedupSearchTerms(rawUrl: string): string[] {
+  try {
+    const cleaned = stripTrackingParams(rawUrl.trim());
+    const parsed = new URL(cleaned);
+    parsed.hash = "";
+    if (parsed.pathname.length > 1) {
+      parsed.pathname = parsed.pathname.replace(/\/+$/, "");
+    }
+    const base = `${parsed.host}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+    const terms: string[] = [base];
+    const params = Array.from(parsed.searchParams.entries()).sort(([ak, av], [bk, bv]) =>
+      ak === bk ? av.localeCompare(bv) : ak.localeCompare(bk),
+    );
+    for (const [key, value] of params) {
+      const token = value ? `${key}=${value}` : key;
+      if (token && !terms.includes(token)) {
+        terms.push(token);
+      }
+    }
+    return terms;
+  } catch {
+    return [];
   }
 }
 

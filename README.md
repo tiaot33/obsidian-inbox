@@ -15,7 +15,7 @@
 | 记闪念 | `POST /api/fleeting` | `add_fleeting` | 写入 | 锁定 `01-每日/zk/YYYY-MM-DD HHmm.md`；只新建不覆盖（同分钟自动补 `-2`）；`topics:` 锁死为空 |
 | 读每日记录 | `GET /api/daily` | `get_daily` | 只读 | 仅读取 `01-每日/YYYY/MM/YYYY-MM-DD.md`，供 AI 追加前去重与对齐格式 |
 | 追加每日记录 | `POST /api/daily` | `append_daily` | 写入 | 不存在则套模板新建；已存在则只追加到 `## 工作记录` 下，`409` 自动重试 |
-| 保存网页剪藏 | `POST /api/clipping` | `add_clipping` | 写入 | 锁定 `Clippings/YYYY-MM-DD/<标题>.md`；支持**直传 AI 整理好的 `markdown`**（覆盖登录墙/长尾来源）或仅传 `url` 由服务端抓取；同日同 URL 自动幂等判重；`topics:` 锁死为空进每周队列 |
+| 保存网页剪藏 | `POST /api/clipping` | `add_clipping` | 写入 | 锁定 `Clippings/YYYY-MM-DD/<标题>.md`；支持**直传 AI 整理好的 `markdown`**（覆盖登录墙/长尾来源）或仅传 `url` 由服务端抓取；写入前通过 GitHub Code Search 在 `Clippings/` 与 `00-临时/` 跨天 URL 幂等判重（同日碰撞兜底）；`topics:` 锁死为空进每周队列 |
 | 查阅近期收件箱 | `GET /api/recent` | `list_recent_inbox` | 只读 | 仅限列举或按 `readPath` 读取 `01-每日` 与 `Clippings` 白名单内文件，绝不访问 `30-知识库/` |
 
 - 不提供删除、重命名、任意路径读写接口。

@@ -4,10 +4,13 @@ import test from "node:test";
 import { loadConfig } from "../src/config.js";
 import { AppError } from "../src/errors.js";
 import {
+  assertAllowedDedupReadPath,
   assertAllowedVaultDirPath,
   assertAllowedVaultPath,
+  type DedupSearchScope,
   type VaultDirEntry,
   type VaultFile,
+  type VaultSearchHit,
   type VaultStore,
   type WriteResult,
 } from "../src/github.js";
@@ -19,12 +22,44 @@ class MemoryVaultStore implements VaultStore {
   private rev = 0;
   conflictNextUpdateOnce = false;
   throwUnhandledOnCreate = false;
+  simulateSearchIndexLag = false;
+  failSearchOnce = false;
 
   async getFile(filePath: string): Promise<VaultFile | null> {
     assertAllowedVaultPath(filePath);
     const entry = this.files.get(filePath);
     if (!entry) return null;
     return { path: filePath, content: entry.content, sha: entry.sha };
+  }
+
+  async getDedupFile(filePath: string): Promise<VaultFile | null> {
+    assertAllowedDedupReadPath(filePath);
+    const entry = this.files.get(filePath);
+    if (!entry) return null;
+    return { path: filePath, content: entry.content, sha: entry.sha };
+  }
+
+  async searchDedupFiles(terms: string[], scope: DedupSearchScope): Promise<VaultSearchHit[]> {
+    if (this.failSearchOnce) {
+      this.failSearchOnce = false;
+      throw new AppError(502, "GITHUB_READ_ERROR", "GitHub code search failed with HTTP 403");
+    }
+    if (this.simulateSearchIndexLag || terms.length === 0) {
+      return [];
+    }
+    const prefix = `${scope}/`;
+    const hits: VaultSearchHit[] = [];
+    for (const [filePath, entry] of this.files.entries()) {
+      if (!filePath.startsWith(prefix)) continue;
+      if (!terms.every((t) => entry.content.includes(t))) continue;
+      try {
+        assertAllowedDedupReadPath(filePath);
+      } catch {
+        continue;
+      }
+      hits.push({ path: filePath });
+    }
+    return hits;
   }
 
   async listDir(dirPath: string): Promise<VaultDirEntry[]> {
@@ -466,5 +501,191 @@ test("MCP endpoint exposes the 6 AI-oriented tools with annotations, follows JSO
     assert.ok(!errText.includes("secret-internal-stack-detail"));
   } finally {
     await close();
+  }
+});
+
+test("Cross-day clipping dedup searches Clippings and 00-临时, verifies frontmatter URL, and degrades safely", async () => {
+  const store = new MemoryVaultStore();
+  let clipFetchCount = 0;
+  const fixedNow = new Date("2026-11-29T09:45:00.000Z"); // 2026-11-29 17:45 Asia/Shanghai
+  const service = new InboxService({
+    store,
+    timeZone: "Asia/Shanghai",
+    now: () => fixedNow,
+    clipperOptions: { timeoutMs: 5000, minContentLength: 20 },
+    clipImpl: async (url) => {
+      clipFetchCount++;
+      const canonical = url.includes("short.link/go") ? "https://go.dev/blog/escape-analysis" : url;
+      return {
+        url: canonical,
+        title: "Fresh Fetched Title",
+        markdown: "Freshly extracted article body.",
+        wordCount: 5,
+      };
+    },
+  });
+
+  const server = createHttpServer({ apiToken: "secret-token", service });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const authHeaders = {
+    Authorization: "Bearer secret-token",
+    "Content-Type": "application/json",
+  };
+
+  try {
+    // Seed historical clipping (different date & title), a 00-临时 note, a body-only mention, and a 30-知识库 note
+    store.files.set("Clippings/2026-10-15/Go Escape Analysis.md", {
+      sha: "sha-old-clip",
+      content: [
+        "---",
+        'title: "Go Escape Analysis"',
+        'url: "https://go.dev/blog/escape-analysis"',
+        "---",
+        "",
+        "# Go Escape Analysis",
+        "",
+        "Historical clipping body.",
+      ].join("\n"),
+    });
+    store.files.set("00-临时/待整理文章.md", {
+      sha: "sha-tmp",
+      content: [
+        "---",
+        'title: "临时保存的好文"',
+        'source: "https://example.com/temp-note?a=1&b=2"',
+        "---",
+        "",
+        "正文内容。",
+      ].join("\n"),
+    });
+    store.files.set("Clippings/2026-10-20/Ref Only.md", {
+      sha: "sha-ref",
+      content: [
+        "---",
+        'title: "Ref Only"',
+        'url: "https://example.com/other-post"',
+        "---",
+        "",
+        "See also https://example.com/brand-new for details.",
+      ].join("\n"),
+    });
+    store.files.set("30-知识库/Go/已归档.md", {
+      sha: "sha-kb",
+      content: '---\ntitle: "已归档"\nurl: "https://example.com/kb-only"\n---\n\n正文。\n',
+    });
+
+    // 1. Cross-day duplicate in Clippings (different title & tracking params) -> 200 existing, skips clipImpl
+    const dupOld = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://go.dev/blog/escape-analysis?utm_source=hn#top",
+        title: "Go 逃逸分析中文译版",
+        markdown: "# Go 逃逸分析中文译版\n\n翻译正文",
+      }),
+    });
+    assert.equal(dupOld.status, 200);
+    const dupOldJson = (await dupOld.json()) as { action: string; path: string; title: string };
+    assert.equal(dupOldJson.action, "existing");
+    assert.equal(dupOldJson.path, "Clippings/2026-10-15/Go Escape Analysis.md");
+    assert.equal(dupOldJson.title, "Go Escape Analysis");
+    assert.equal(clipFetchCount, 0);
+    assert.equal(store.files.has("Clippings/2026-11-29/Go 逃逸分析中文译版.md"), false);
+
+    // 2. Duplicate in 00-临时 (different query param order & source: frontmatter) -> 200 existing, skips clipImpl
+    const dupTemp = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://example.com/temp-note?b=2&utm_medium=ios&a=1",
+      }),
+    });
+    assert.equal(dupTemp.status, 200);
+    const dupTempJson = (await dupTemp.json()) as { action: string; path: string; title: string };
+    assert.equal(dupTempJson.action, "existing");
+    assert.equal(dupTempJson.path, "00-临时/待整理文章.md");
+    assert.equal(dupTempJson.title, "临时保存的好文");
+    assert.equal(clipFetchCount, 0);
+
+    // 3. Short link that redirects to already-clipped canonical URL -> 200 existing after clipImpl
+    const dupRedir = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ url: "https://short.link/go" }),
+    });
+    assert.equal(dupRedir.status, 200);
+    const dupRedirJson = (await dupRedir.json()) as { action: string; path: string; url: string };
+    assert.equal(dupRedirJson.action, "existing");
+    assert.equal(dupRedirJson.path, "Clippings/2026-10-15/Go Escape Analysis.md");
+    assert.equal(dupRedirJson.url, "https://go.dev/blog/escape-analysis");
+    assert.equal(clipFetchCount, 1);
+
+    // 4. URL mentioned only in another clipping's body (not frontmatter) -> NOT duplicate, creates new file
+    const bodyMention = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://example.com/brand-new",
+        title: "Brand New Article",
+        markdown: "# Brand New Article\n\nBody text.",
+      }),
+    });
+    assert.equal(bodyMention.status, 201);
+    const bodyMentionJson = (await bodyMention.json()) as { action: string; path: string };
+    assert.equal(bodyMentionJson.action, "created");
+    assert.equal(bodyMentionJson.path, "Clippings/2026-11-29/Brand New Article.md");
+
+    // 5. Same-day collision dedup still works even when GitHub search index lags (returns [])
+    store.simulateSearchIndexLag = true;
+    const sameDayLag = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://example.com/brand-new?utm_source=share",
+        title: "Brand New Article",
+        markdown: "# Brand New Article\n\nBody text.",
+      }),
+    });
+    store.simulateSearchIndexLag = false;
+    assert.equal(sameDayLag.status, 200);
+    const sameDayLagJson = (await sameDayLag.json()) as { action: string; path: string };
+    assert.equal(sameDayLagJson.action, "existing");
+    assert.equal(sameDayLagJson.path, "Clippings/2026-11-29/Brand New Article.md");
+
+    // 6. URL only in 30-知识库 (outside Clippings + 00-临时) -> NOT treated as duplicate
+    const kbOnly = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://example.com/kb-only",
+        title: "KB Only Article",
+        markdown: "# KB Only Article\n\nBody text.",
+      }),
+    });
+    assert.equal(kbOnly.status, 201);
+
+    // 7. Search API error degrades gracefully and still creates clipping
+    store.failSearchOnce = true;
+    const afterSearchErr = await fetch(`${baseUrl}/api/clipping`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({
+        url: "https://example.com/after-rate-limit",
+        title: "After Rate Limit",
+        markdown: "# After Rate Limit\n\nBody text.",
+      }),
+    });
+    assert.equal(afterSearchErr.status, 201);
+
+    // 8. Public read endpoint still blocks 00-临时/
+    const forbiddenTempRead = await fetch(
+      `${baseUrl}/api/recent?readPath=${encodeURIComponent("00-临时/待整理文章.md")}`,
+      { headers: authHeaders },
+    );
+    assert.equal(forbiddenTempRead.status, 403);
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close((err) => (err ? reject(err) : resolve())));
   }
 });

@@ -216,7 +216,7 @@ export function createMcpServer(service: InboxService): McpServer {
     {
       title: "Save Web Clipping",
       description:
-        "Save a web clipping. Pass `markdown` + metadata directly when you have already cleaned/translated the article (or fetched a non-public/long-tail page); omit `markdown` to let the server fetch `url` directly. Idempotent for same-day duplicate URLs (`action: 'existing'`).",
+        "Save a web clipping. Pass `markdown` + metadata directly when you have already cleaned/translated the article (or fetched a non-public/long-tail page); omit `markdown` to let the server fetch `url` directly. Idempotent for duplicate URLs (`action: 'existing'`).",
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
